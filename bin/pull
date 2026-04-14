@@ -1,0 +1,103 @@
+#!/bin/bash
+set -euo pipefail
+
+PORT=7890
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEST="${1:-$REPO_ROOT/dotfiles}"
+
+echo "Scanning for dotfile servers on local network..."
+
+# Browse for Bonjour-registered dotfiles services
+tmpfile=$(mktemp)
+dns-sd -B _dotfiles._tcp local > "$tmpfile" 2>&1 &
+browse_pid=$!
+sleep 3
+kill "$browse_pid" 2>/dev/null || true
+wait "$browse_pid" 2>/dev/null || true
+
+# Parse discovered instances
+declare -a instances=()
+while IFS= read -r line; do
+  # Instance name is everything after the last multi-space gap
+  name=$(echo "$line" | sed 's/.*_dotfiles._tcp\. *//')
+  if [ -n "$name" ]; then
+    instances+=("$name")
+  fi
+done < <(grep "Add" "$tmpfile")
+rm -f "$tmpfile"
+
+if [ ${#instances[@]} -eq 0 ]; then
+  echo "No dotfile servers found."
+  echo "Make sure the other machine is running: ./bin/serve"
+  exit 1
+fi
+
+# If only one server, auto-select it
+if [ ${#instances[@]} -eq 1 ]; then
+  echo "Found: ${instances[0]}"
+  selected="${instances[0]}"
+else
+  echo ""
+  echo "Found servers:"
+  for i in "${!instances[@]}"; do
+    echo "  $((i + 1))) ${instances[$i]}"
+  done
+  echo ""
+  read -rp "Pick a server [1-${#instances[@]}]: " choice
+  idx=$((choice - 1))
+  if [ "$idx" -lt 0 ] || [ "$idx" -ge ${#instances[@]} ]; then
+    echo "Invalid choice"
+    exit 1
+  fi
+  selected="${instances[$idx]}"
+fi
+
+# Resolve the service to get hostname and port
+echo "Resolving ${selected}..."
+tmpfile=$(mktemp)
+dns-sd -L "$selected" _dotfiles._tcp local > "$tmpfile" 2>&1 &
+resolve_pid=$!
+sleep 2
+kill "$resolve_pid" 2>/dev/null || true
+wait "$resolve_pid" 2>/dev/null || true
+
+hostname=$(grep "can be reached at" "$tmpfile" | sed 's/.*can be reached at //' | sed 's/:.*//')
+rm -f "$tmpfile"
+
+if [ -z "$hostname" ]; then
+  echo "Could not resolve server"
+  exit 1
+fi
+
+# Resolve hostname to IP
+ip=$(dscacheutil -q host -a name "$hostname" 2>/dev/null | grep "ip_address" | head -1 | awk '{print $2}')
+
+if [ -z "$ip" ]; then
+  echo "Could not resolve IP for $hostname"
+  exit 1
+fi
+
+if [ -d "$DEST" ] && [ "$(ls -A "$DEST" 2>/dev/null)" ]; then
+  echo ""
+  read -rp "This will overwrite existing files in ${DEST}. Continue? [y/N]: " confirm
+  if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
+    echo "Aborted."
+    exit 0
+  fi
+
+  # Archive existing dotfiles before overwriting
+  ARCHIVE_DIR="$REPO_ROOT/archive"
+  mkdir -p "$ARCHIVE_DIR"
+  TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+  ARCHIVE_FILE="$ARCHIVE_DIR/dotfiles-${TIMESTAMP}.tar.gz"
+  tar czf "$ARCHIVE_FILE" -C "$DEST" .
+  echo "Archived existing dotfiles to ${ARCHIVE_FILE}"
+fi
+
+echo "Downloading from ${selected} (${ip})..."
+echo ""
+
+mkdir -p "$DEST"
+curl -s "http://${ip}:${PORT}/dotfiles.tar.gz" | tar xz -C "$DEST"
+
+echo "Done! Dotfiles saved to ${DEST}"

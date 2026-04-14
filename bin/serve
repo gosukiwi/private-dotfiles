@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+
+PORT=7890
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DOTFILES_DIR="$REPO_ROOT/dotfiles"
+SERVICE_NAME="Dotfiles $(hostname -s)"
+
+if [ ! -d "$DOTFILES_DIR" ]; then
+  echo "Error: $DOTFILES_DIR not found. Add your config files there first."
+  exit 1
+fi
+
+# Create temp dir with tarball
+TMPDIR=$(mktemp -d)
+cleanup() {
+  rm -rf "$TMPDIR"
+  kill "$DNS_PID" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+tar czf "$TMPDIR/dotfiles.tar.gz" -C "$DOTFILES_DIR" .
+
+# Register Bonjour service so pull script can discover us
+dns-sd -R "$SERVICE_NAME" _dotfiles._tcp local "$PORT" >/dev/null 2>&1 &
+DNS_PID=$!
+
+# Get local IP
+IP=$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || echo "unknown")
+
+echo "Serving dotfiles on http://${IP}:${PORT}"
+echo "Discoverable as: \"${SERVICE_NAME}\""
+echo ""
+echo "On the other machine, run: ./bin/pull"
+echo "Press Ctrl+C to stop."
+echo ""
+
+# Serve the tarball
+cd "$TMPDIR"
+python3 -m http.server "$PORT" --bind 0.0.0.0
